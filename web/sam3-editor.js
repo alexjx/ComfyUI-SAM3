@@ -47,7 +47,7 @@ async function uploadMask(filepath, formData) {
 		method: 'POST',
 		body: formData
 	}).then(response => {}).catch(error => {
-		console.error('Error:', error);
+		// console.error('Error:', error);
 	});
 
 	ComfyApp.clipspace.imgs[ComfyApp.clipspace['selectedIndex']] = new Image();

@@ -18,6 +18,7 @@ from .utils import (
     masks_to_comfy_mask,
     visualize_masks_on_image,
     tensor_to_list,
+    sam3_interactive_context,
 )
 from .sam3_model_patcher import SAM3ModelPatcher
 

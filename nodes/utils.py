@@ -87,11 +87,13 @@ def masks_to_comfy_mask(masks):
         masks: torch.Tensor [N, H, W] or [N, 1, H, W] binary masks
 
     Returns:
-        ComfyUI mask tensor [N, H, W] in range [0, 1] on CPU
+        ComfyUI mask tensor [N, H, W] in range [0, 1] on CPU in float32
     """
     if isinstance(masks, torch.Tensor):
-        # Ensure float type and range [0, 1]
-        masks = masks.float()
+        # FIX: Explicitly convert to float32 to prevent bfloat16 leakage
+        # Some operations may have bfloat16 from autocast context
+        masks = masks.to(torch.float32)
+
         if masks.max() > 1.0:
             masks = masks / 255.0
 
@@ -102,7 +104,8 @@ def masks_to_comfy_mask(masks):
         # Move to CPU to ensure compatibility with downstream nodes
         return masks.cpu()
     elif isinstance(masks, np.ndarray):
-        masks = torch.from_numpy(masks).float()
+        # Explicitly use float32 for numpy arrays too
+        masks = torch.from_numpy(masks).to(torch.float32)
         if masks.max() > 1.0:
             masks = masks / 255.0
 
@@ -232,6 +235,28 @@ def inference_context():
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+
+
+@contextmanager
+def sam3_interactive_context():
+    """
+    Context manager for SAM3 interactive predictions that require bf16 autocast.
+
+    This properly scopes the bf16 autocast to only the interactive prediction
+    operations, preventing global pollution of the autocast state.
+
+    Usage:
+        with sam3_interactive_context():
+            model.predict_inst(...)
+    """
+    # Enter bf16 autocast context for SAM3 interactive predictions
+    autocast_ctx = torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=torch.cuda.is_available())
+    autocast_ctx.__enter__()
+    try:
+        yield
+    finally:
+        # Always exit the context to prevent pollution
+        autocast_ctx.__exit__(None, None, None)
 
 
 def cleanup_gpu_memory():
