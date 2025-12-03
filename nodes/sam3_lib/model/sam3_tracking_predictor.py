@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates. All Rights Reserved
 
+import contextlib
 import logging
 from collections import OrderedDict
 
@@ -58,16 +59,28 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
         self.max_point_num_in_prompt_enc = max_point_num_in_prompt_enc
         self.non_overlap_masks_for_output = non_overlap_masks_for_output
 
-        # Use autocast with dtype based on GPU capability
-        autocast_dtype = _get_autocast_dtype()
-        if autocast_dtype is not None:
-            self.bf16_context = torch.autocast(device_type="cuda", dtype=autocast_dtype)
-            self.bf16_context.__enter__()  # keep using for the entire model process
-        else:
-            self.bf16_context = None
+        # Store autocast dtype based on GPU capability for use in properly scoped contexts
+        self.autocast_dtype = _get_autocast_dtype()
 
         self.iter_use_prev_mask_pred = True
         self.add_all_frames_to_correct_as_cond = True
+
+    @property
+    def autocast_context(self):
+        """
+        Get a properly scoped autocast context manager for model inference.
+
+        Returns a torch.autocast context if BFloat16/Float16 is supported,
+        otherwise returns a null context (no-op).
+
+        Usage:
+            with self.autocast_context:
+                output = self.model(input)
+        """
+        if self.autocast_dtype is not None:
+            return torch.autocast(device_type="cuda", dtype=self.autocast_dtype)
+        else:
+            return contextlib.nullcontext()
 
     @torch.inference_mode()
     def init_state(
@@ -665,26 +678,28 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
         ) = self._get_image_feature(inference_state, frame_idx, batch_size)
 
         # Feed the empty mask and image feature above to get a dummy object pointer
-        current_out = self.track_step(
-            frame_idx=frame_idx,
-            is_init_cond_frame=True,
-            current_vision_feats=current_vision_feats,
-            current_vision_pos_embeds=current_vision_pos_embeds,
-            feat_sizes=feat_sizes,
-            image=image,
-            point_inputs=None,
-            mask_inputs=mask_inputs,
-            gt_masks=None,
-            frames_to_add_correction_pt=[],
-            output_dict={
-                "cond_frame_outputs": {},
-                "non_cond_frame_outputs": {},
-            },
-            num_frames=inference_state["num_frames"],
-            track_in_reverse=False,
-            run_mem_encoder=False,
-            prev_sam_mask_logits=None,
-        )
+        # Apply autocast for performance optimization during tracking
+        with self.autocast_context:
+            current_out = self.track_step(
+                frame_idx=frame_idx,
+                is_init_cond_frame=True,
+                current_vision_feats=current_vision_feats,
+                current_vision_pos_embeds=current_vision_pos_embeds,
+                feat_sizes=feat_sizes,
+                image=image,
+                point_inputs=None,
+                mask_inputs=mask_inputs,
+                gt_masks=None,
+                frames_to_add_correction_pt=[],
+                output_dict={
+                    "cond_frame_outputs": {},
+                    "non_cond_frame_outputs": {},
+                },
+                num_frames=inference_state["num_frames"],
+                track_in_reverse=False,
+                run_mem_encoder=False,
+                prev_sam_mask_logits=None,
+            )
         return current_out["obj_ptr"]
 
     @torch.inference_mode()
@@ -1041,7 +1056,9 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
             else:
                 # Cache miss -- we will run inference on a single image
                 image = inference_state["images"][frame_idx].to(inference_state["device"]).float().unsqueeze(0)
-                backbone_out = self.forward_image(image)
+                # Apply autocast for performance optimization during backbone forward pass
+                with self.autocast_context:
+                    backbone_out = self.forward_image(image)
                 # Cache the most recent frame's feature (for repeated interactions with
                 # a frame; we can use an LRU cache for more frames in the future).
                 inference_state["cached_features"] = {frame_idx: (image, backbone_out)}
@@ -1091,22 +1108,24 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
 
         # point and mask should not appear as input simultaneously on the same frame
         assert point_inputs is None or mask_inputs is None
-        current_out = self.track_step(
-            frame_idx=frame_idx,
-            is_init_cond_frame=is_init_cond_frame,
-            current_vision_feats=current_vision_feats,
-            current_vision_pos_embeds=current_vision_pos_embeds,
-            feat_sizes=feat_sizes,
-            image=image,
-            point_inputs=point_inputs,
-            mask_inputs=mask_inputs,
-            output_dict=output_dict,
-            num_frames=inference_state["num_frames"],
-            track_in_reverse=reverse,
-            run_mem_encoder=run_mem_encoder,
-            prev_sam_mask_logits=prev_sam_mask_logits,
-            use_prev_mem_frame=use_prev_mem_frame,
-        )
+        # Apply autocast for performance optimization during tracking
+        with self.autocast_context:
+            current_out = self.track_step(
+                frame_idx=frame_idx,
+                is_init_cond_frame=is_init_cond_frame,
+                current_vision_feats=current_vision_feats,
+                current_vision_pos_embeds=current_vision_pos_embeds,
+                feat_sizes=feat_sizes,
+                image=image,
+                point_inputs=point_inputs,
+                mask_inputs=mask_inputs,
+                output_dict=output_dict,
+                num_frames=inference_state["num_frames"],
+                track_in_reverse=reverse,
+                run_mem_encoder=run_mem_encoder,
+                prev_sam_mask_logits=prev_sam_mask_logits,
+                use_prev_mem_frame=use_prev_mem_frame,
+            )
 
         # optionally offload the output to CPU memory to save GPU space
         storage_device = inference_state["storage_device"]
@@ -1153,14 +1172,16 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
         image, _, current_vision_feats, _, feat_sizes = self._get_image_feature(
             inference_state, frame_idx, batch_size
         )
-        maskmem_features, maskmem_pos_enc = self._encode_new_memory(
-            image=image,
-            current_vision_feats=current_vision_feats,
-            feat_sizes=feat_sizes,
-            pred_masks_high_res=high_res_masks,
-            object_score_logits=object_score_logits,
-            is_mask_from_pts=is_mask_from_pts,
-        )
+        # Apply autocast for performance optimization during memory encoding
+        with self.autocast_context:
+            maskmem_features, maskmem_pos_enc = self._encode_new_memory(
+                image=image,
+                current_vision_feats=current_vision_feats,
+                feat_sizes=feat_sizes,
+                pred_masks_high_res=high_res_masks,
+                object_score_logits=object_score_logits,
+                is_mask_from_pts=is_mask_from_pts,
+            )
 
         # optionally offload the output to CPU memory to save GPU space
         storage_device = inference_state["storage_device"]
