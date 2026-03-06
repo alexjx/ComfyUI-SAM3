@@ -59,13 +59,13 @@ def dilate_masks(masks: torch.Tensor, dilation: int) -> torch.Tensor:
         if dilation > 0:
             # Dilate (expand)
             kernel = cv2.getStructuringElement(
-                cv2.MORPH_RECT, (dilation * 2 + 1, dilation * 2 + 1)
+                cv2.MORPH_ELLIPSE, (dilation * 2 + 1, dilation * 2 + 1)
             )
             dilated = cv2.dilate(mask_uint8, kernel, iterations=1)
         else:
             # Erode (shrink)
             kernel = cv2.getStructuringElement(
-                cv2.MORPH_RECT, (abs(dilation) * 2 + 1, abs(dilation) * 2 + 1)
+                cv2.MORPH_ELLIPSE, (abs(dilation) * 2 + 1, abs(dilation) * 2 + 1)
             )
             dilated = cv2.erode(mask_uint8, kernel, iterations=1)
 
