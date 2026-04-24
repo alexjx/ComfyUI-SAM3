@@ -207,6 +207,70 @@ def make_crop_region(w, h, bbox, crop_factor, crop_min_size=None, round_to=0):
     return [new_x1, new_y1, new_x2, new_y2]
 
 
+def make_crop_region_v2(
+    w,
+    h,
+    bbox,
+    crop_context,
+    min_factor=0.0,
+    round_to=0,
+):
+    """
+    Create an adaptive crop region around a bounding box.
+
+    The crop grows from the bbox toward the full image based on the amount of
+    unused image context, then optionally applies a minimum size floor.
+
+    Args:
+        w: Image width
+        h: Image height
+        bbox: Bounding box [x1, y1, x2, y2]
+        crop_context: Context blend in the range [0.0, 1.0]
+        min_factor: Optional minimum crop multiplier per axis (0.0 disables)
+        round_to: Round crop dimensions to multiple of this value
+
+    Returns:
+        [new_x1, new_y1, new_x2, new_y2]
+    """
+    x1, y1, x2, y2 = bbox
+    bbox_w = x2 - x1
+    bbox_h = y2 - y1
+
+    occupancy = max(bbox_w / w, bbox_h / h)
+    occupancy = min(max(occupancy, 0.0), 1.0)
+    adaptive = 1.0 - occupancy
+
+    crop_w = bbox_w + (w - bbox_w) * crop_context * adaptive
+    crop_h = bbox_h + (h - bbox_h) * crop_context * adaptive
+    crop_w = max(crop_w, bbox_w)
+    crop_h = max(crop_h, bbox_h)
+
+    if min_factor > 0.0:
+        crop_w = max(crop_w, bbox_w * min_factor)
+        crop_h = max(crop_h, bbox_h * min_factor)
+
+    if round_to > 0:
+        crop_w = int(np.ceil(crop_w / round_to) * round_to)
+        crop_h = int(np.ceil(crop_h / round_to) * round_to)
+
+    kernel_x = x1 + bbox_w / 2
+    kernel_y = y1 + bbox_h / 2
+
+    new_x1 = int(kernel_x - crop_w / 2)
+    new_y1 = int(kernel_y - crop_h / 2)
+
+    new_x1, new_x2 = normalize_region(w, new_x1, crop_w)
+    new_y1, new_y2 = normalize_region(h, new_y1, crop_h)
+
+    log.info(
+        f"[SAM3 V2] crop_context={crop_context:.2f}, min_factor={min_factor:.2f}, "
+        f"bbox=({bbox_w:.0f}x{bbox_h:.0f}) -> crop=({new_x2-new_x1}x{new_y2-new_y1}) "
+        f"at ({new_x1},{new_y1},{new_x2},{new_y2})"
+    )
+
+    return [new_x1, new_y1, new_x2, new_y2]
+
+
 def deduplicate_masks_by_iou(
     masks: torch.Tensor,
     boxes: torch.Tensor,
@@ -394,6 +458,80 @@ def masks_and_boxes_to_segs(
         # Create SEG item
         seg_item = SEG(
             cropped_image=None,  # No default image by default
+            cropped_mask=cropped_mask.astype(np.float32),
+            confidence=float(score),
+            crop_region=tuple(crop_region),
+            bbox=tuple(map(int, box)),
+            label=label,
+            control_net_wrapper=None,
+        )
+        seg_items.append(seg_item)
+
+    return ((h, w), seg_items)
+
+
+def masks_and_boxes_to_segs_v2(
+    masks: torch.Tensor,
+    boxes: torch.Tensor,
+    scores: torch.Tensor,
+    labels: List[str],
+    image_shape: Tuple[int, int],
+    crop_context: float = 0.5,
+    min_factor: float = 0.0,
+    drop_size: int = 10,
+    bbox_fill: bool = False,
+    round_to: int = 0,
+) -> Tuple:
+    """
+    Convert SAM3 masks and boxes to SEGS format using adaptive crop context.
+
+    Args:
+        masks: torch.Tensor [N, H, W] binary masks
+        boxes: torch.Tensor [N, 4] bounding boxes in [x1, y1, x2, y2]
+        scores: torch.Tensor [N] confidence scores
+        labels: List[str] label for each mask
+        image_shape: Tuple[int, int] (height, width) of original image
+        crop_context: Context blend in the range [0.0, 1.0]
+        min_factor: Optional minimum crop multiplier per axis (0.0 disables)
+        drop_size: Minimum size to keep a segment
+        bbox_fill: Fill bounding box in mask
+        round_to: Round crop dimensions to multiple of this value
+
+    Returns:
+        SEGS tuple: (shape, items) where shape is (h, w) and items is list of SEG
+    """
+    h, w = image_shape
+    seg_items = []
+
+    masks_np = masks.cpu().numpy()
+    boxes_np = boxes.cpu().numpy()
+    scores_np = scores.cpu().numpy()
+
+    for i, (mask, box, score, label) in enumerate(
+        zip(masks_np, boxes_np, scores_np, labels)
+    ):
+        x1, y1, x2, y2 = box
+
+        if (x2 - x1) < drop_size or (y2 - y1) < drop_size:
+            log.info(
+                f"[SAM3 V2] Filtered '{label}': bbox size {int(x2-x1)}x{int(y2-y1)} < drop_size {drop_size}"
+            )
+            continue
+
+        mask = np.squeeze(mask)
+
+        crop_region = make_crop_region_v2(
+            w, h, box, crop_context, min_factor=min_factor, round_to=round_to
+        )
+
+        cx1, cy1, cx2, cy2 = crop_region
+        cropped_mask = mask[cy1:cy2, cx1:cx2].copy()
+
+        if bbox_fill:
+            cropped_mask[y1 - cy1 : y2 - cy1, x1 - cx1 : x2 - cx1] = 1.0
+
+        seg_item = SEG(
+            cropped_image=None,
             cropped_mask=cropped_mask.astype(np.float32),
             confidence=float(score),
             crop_region=tuple(crop_region),
@@ -706,6 +844,310 @@ class SAM3MultiConceptGroundingSEGS:
         log.info(f"[SAM3 MultiConcept] Final: {len(segs[1])} SEGS")
 
         # Offload model if requested
+        if offload_model:
+            sam3_model.unpatch_model()
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        return (segs,)
+
+
+class SAM3MultiConceptGroundingSEGSV2:
+    """
+    Multi-concept text-based segmentation node that outputs SEGS.
+
+    V2 keeps the same detection and SEGS output behavior as the original node,
+    but replaces crop_factor with adaptive crop_context plus an optional minimum
+    crop floor.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "sam3_model": (
+                    "SAM3_MODEL",
+                    {"tooltip": "SAM3 model loaded from LoadSAM3Model node"},
+                ),
+                "image": (
+                    "IMAGE",
+                    {"tooltip": "Input image to perform segmentation on"},
+                ),
+                "concepts": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": False,
+                        "tooltip": "Comma-separated concepts to detect (e.g., 'cat,dog,person')",
+                    },
+                ),
+                "confidence_threshold": (
+                    "FLOAT",
+                    {
+                        "default": 0.3,
+                        "min": 0.0,
+                        "max": 1.0,
+                        "step": 0.01,
+                        "tooltip": "Minimum confidence score to keep detections",
+                    },
+                ),
+                "crop_context": (
+                    "FLOAT",
+                    {
+                        "default": 0.5,
+                        "min": 0.0,
+                        "max": 1.0,
+                        "step": 0.01,
+                        "tooltip": "Adaptive crop blend from bbox to image context (0.0 = bbox only, 1.0 = max context)",
+                    },
+                ),
+                "drop_size": (
+                    "INT",
+                    {
+                        "default": 10,
+                        "min": 1,
+                        "max": 4096,
+                        "step": 1,
+                        "tooltip": "Minimum size (pixels) to keep a detection",
+                    },
+                ),
+            },
+            "optional": {
+                "min_factor": (
+                    "FLOAT",
+                    {
+                        "default": 0.0,
+                        "min": 0.0,
+                        "max": 10.0,
+                        "step": 0.1,
+                        "tooltip": "Minimum crop size as a bbox multiplier per axis (0.0 disables the floor)",
+                    },
+                ),
+                "max_detections_per_concept": (
+                    "INT",
+                    {
+                        "default": -1,
+                        "min": -1,
+                        "max": 100,
+                        "step": 1,
+                        "tooltip": "Maximum detections per concept (-1 for all)",
+                    },
+                ),
+                "mask_expansion": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": -100,
+                        "max": 100,
+                        "step": 1,
+                        "tooltip": "Expand/shrink masks by N pixels (positive=expand, negative=shrink)",
+                    },
+                ),
+                "dedup_threshold": (
+                    "FLOAT",
+                    {
+                        "default": 0.0,
+                        "min": 0.0,
+                        "max": 1.0,
+                        "step": 0.01,
+                        "tooltip": "IoU threshold for removing duplicate masks (0.0 = no deduplication)",
+                    },
+                ),
+                "bbox_fill": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "tooltip": "Fill bounding box area in mask (useful for detail processing)",
+                    },
+                ),
+                "round_to": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": 0,
+                        "max": 64,
+                        "step": 1,
+                        "tooltip": "Round crop dimensions to multiple of this value (0 = no rounding)",
+                    },
+                ),
+                "offload_model": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "Move model to CPU after segmentation to free VRAM",
+                    },
+                ),
+            },
+        }
+
+    RETURN_TYPES = ("SEGS",)
+    RETURN_NAMES = ("segs",)
+    FUNCTION = "segment"
+    CATEGORY = "SAM3/SEGS"
+
+    def segment(
+        self,
+        sam3_model,
+        image,
+        concepts: str,
+        confidence_threshold: float = 0.3,
+        crop_context: float = 0.5,
+        drop_size: int = 10,
+        min_factor: float = 0.0,
+        max_detections_per_concept: int = -1,
+        mask_expansion: int = 0,
+        dedup_threshold: float = 0.0,
+        bbox_fill: bool = False,
+        round_to: int = 0,
+        offload_model: bool = True,
+    ):
+        """
+        Perform multi-concept text-based segmentation.
+
+        Args:
+            sam3_model: SAM3ModelPatcher from LoadSAM3Model node
+            image: ComfyUI image tensor [B, H, W, C]
+            concepts: Comma-separated text concepts
+            confidence_threshold: Minimum confidence for detections
+            crop_context: Adaptive context blend in the range [0.0, 1.0]
+            drop_size: Minimum size to keep detections
+            min_factor: Minimum crop multiplier per axis (0.0 disables the floor)
+            max_detections_per_concept: Max detections per concept (-1 for all)
+            mask_expansion: Expand/shrink masks by N pixels (positive=expand)
+            dedup_threshold: IoU threshold for deduplication (0.0 = no dedup)
+            bbox_fill: Whether to fill bbox in mask
+            round_to: Round crop dimensions to multiple of this value
+            offload_model: Whether to offload model to CPU after
+
+        Returns:
+            Tuple of (SEGS,)
+        """
+        concepts_list = [c.strip() for c in concepts.split(",") if c.strip()]
+
+        log.info(
+            f"[SAM3 MultiConcept V2] Processing concepts: {concepts_list} "
+            f"(crop_context={crop_context:.2f}, min_factor={min_factor:.2f})"
+        )
+
+        if not concepts_list:
+            pil_image = comfy_image_to_pil(image)
+            img_h, img_w = pil_image.size[1], pil_image.size[0]
+            return (((img_h, img_w), []),)
+
+        comfy.model_management.load_models_gpu([sam3_model])
+
+        processor = sam3_model.processor
+        device = sam3_model.sam3_wrapper.device
+
+        if hasattr(processor, "sync_device_with_model"):
+            processor.sync_device_with_model()
+        elif hasattr(processor, "device") and str(processor.device) != str(device):
+            processor.device = str(device)
+
+        pil_image = comfy_image_to_pil(image)
+        img_w, img_h = pil_image.size
+
+        processor.set_confidence_threshold(confidence_threshold)
+        base_state = processor.set_image(pil_image)
+
+        all_masks = []
+        all_boxes = []
+        all_scores = []
+        all_labels = []
+
+        for concept in concepts_list:
+            state = dict(base_state) if isinstance(base_state, dict) else base_state
+            state = processor.set_text_prompt(concept, state)
+
+            masks = state.get("masks", None)
+            boxes = state.get("boxes", None)
+            scores = state.get("scores", None)
+
+            del state
+            gc.collect()
+
+            if masks is None or len(masks) == 0:
+                log.info(
+                    f"[SAM3 MultiConcept V2] '{concept}': no detections (threshold: {confidence_threshold})"
+                )
+                continue
+
+            if scores is not None and len(scores) > 0:
+                sorted_indices = torch.argsort(scores, descending=True)
+                masks = masks[sorted_indices]
+                boxes = boxes[sorted_indices] if boxes is not None else None
+                scores = scores[sorted_indices]
+
+                if (
+                    max_detections_per_concept > 0
+                    and len(masks) > max_detections_per_concept
+                ):
+                    masks = masks[:max_detections_per_concept]
+                    boxes = (
+                        boxes[:max_detections_per_concept]
+                        if boxes is not None
+                        else None
+                    )
+                    scores = scores[:max_detections_per_concept]
+
+            all_masks.append(masks)
+            if boxes is not None:
+                all_boxes.append(boxes)
+            if scores is not None:
+                all_scores.append(scores)
+            all_labels.extend([concept] * len(masks))
+
+            log.info(f"[SAM3 MultiConcept V2] '{concept}': {len(masks)} detections")
+
+        del base_state
+
+        if not all_masks:
+            if offload_model:
+                sam3_model.unpatch_model()
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            return (((img_h, img_w), []),)
+
+        combined_masks = torch.cat(all_masks, dim=0)
+        combined_boxes = torch.cat(all_boxes, dim=0) if all_boxes else None
+        combined_scores = torch.cat(all_scores, dim=0) if all_scores else None
+
+        if mask_expansion != 0:
+            combined_masks = dilate_masks(combined_masks, mask_expansion)
+
+        if dedup_threshold > 0.0:
+            before_count = len(combined_masks)
+            (combined_masks, combined_boxes, combined_scores, all_labels) = (
+                deduplicate_masks_by_iou(
+                    combined_masks,
+                    combined_boxes,
+                    combined_scores,
+                    all_labels,
+                    dedup_threshold,
+                )
+            )
+            after_count = len(combined_masks)
+            log.info(
+                f"[SAM3 MultiConcept V2] Merge: {before_count} -> {after_count} masks (IoU threshold: {dedup_threshold})"
+            )
+
+        segs = masks_and_boxes_to_segs_v2(
+            combined_masks,
+            combined_boxes,
+            combined_scores,
+            all_labels,
+            (img_h, img_w),
+            crop_context,
+            min_factor,
+            drop_size,
+            bbox_fill,
+            round_to,
+        )
+
+        log.info(f"[SAM3 MultiConcept V2] Final: {len(segs[1])} SEGS")
+
         if offload_model:
             sam3_model.unpatch_model()
             gc.collect()
@@ -1384,12 +1826,14 @@ class SAM3GroundingToSEGS:
 # Register the nodes
 NODE_CLASS_MAPPINGS = {
     "SAM3MultiConceptGroundingSEGS": SAM3MultiConceptGroundingSEGS,
+    "SAM3MultiConceptGroundingSEGSV2": SAM3MultiConceptGroundingSEGSV2,
     "SAM3StagedDetectSEGS": SAM3StagedDetectSEGS,
     "SAM3GroundingToSEGS": SAM3GroundingToSEGS,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "SAM3MultiConceptGroundingSEGS": "SAM3 Multi-Concept to SEGS",
+    "SAM3MultiConceptGroundingSEGSV2": "SAM3 Multi-Concept to SEGS V2",
     "SAM3StagedDetectSEGS": "SAM3 Staged Detect SEGS",
     "SAM3GroundingToSEGS": "SAM3 Grounding to SEGS",
 }
