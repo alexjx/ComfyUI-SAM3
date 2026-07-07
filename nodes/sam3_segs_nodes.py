@@ -77,6 +77,39 @@ def dilate_masks(masks: torch.Tensor, dilation: int) -> torch.Tensor:
     return torch.from_numpy(np.stack(result)).to(masks.device)
 
 
+def crop_ratio_to_pixels(expansion: float, crop_region: List[int]) -> int:
+    """Convert a signed crop ratio to a signed pixel radius."""
+    cx1, cy1, cx2, cy2 = crop_region
+    crop_w = max(0, cx2 - cx1)
+    crop_h = max(0, cy2 - cy1)
+    crop_size = min(crop_w, crop_h)
+    pixels = int(round(abs(expansion) * crop_size))
+    return pixels if expansion > 0 else -pixels
+
+
+def dilate_masks_by_crop_ratio(
+    masks: torch.Tensor, expansion: float, crop_regions: List[List[int]]
+) -> torch.Tensor:
+    """
+    Dilate or erode each mask by a ratio of its crop's shorter edge.
+    """
+    if expansion == 0:
+        return masks
+
+    result = []
+    for mask, crop_region in zip(masks, crop_regions):
+        dilation = crop_ratio_to_pixels(expansion, crop_region)
+        if dilation == 0:
+            result.append(torch.squeeze(mask))
+        else:
+            result.append(dilate_masks(mask.unsqueeze(0), dilation)[0])
+
+    if not result:
+        return masks
+
+    return torch.stack(result, dim=0).to(masks.device)
+
+
 from .utils import (
     comfy_image_to_pil,
     pil_to_comfy_image,
@@ -629,7 +662,24 @@ class SAM3MultiConceptGroundingSEGS:
                         "min": -100,
                         "max": 100,
                         "step": 1,
-                        "tooltip": "Expand/shrink masks by N pixels (positive=expand, negative=shrink)",
+                        "tooltip": "Expand/shrink masks by N pixels when mask_expansion_mode is pixels",
+                    },
+                ),
+                "mask_expansion_mode": (
+                    ["pixels", "crop_ratio"],
+                    {
+                        "default": "pixels",
+                        "tooltip": "Use fixed pixel expansion or crop-ratio expansion",
+                    },
+                ),
+                "mask_expansion_ratio": (
+                    "FLOAT",
+                    {
+                        "default": 0.0,
+                        "min": -1.0,
+                        "max": 1.0,
+                        "step": 0.001,
+                        "tooltip": "Expand/shrink masks by crop ratio when mask_expansion_mode is crop_ratio. 0.05 means 5% of the crop's shorter edge.",
                     },
                 ),
                 "dedup_threshold": (
@@ -688,6 +738,8 @@ class SAM3MultiConceptGroundingSEGS:
         bbox_fill: bool = False,
         round_to: int = 0,
         offload_model: bool = False,
+        mask_expansion_mode: str = "pixels",
+        mask_expansion_ratio: float = 0.0,
     ):
         """
         Perform multi-concept text-based segmentation.
@@ -701,6 +753,8 @@ class SAM3MultiConceptGroundingSEGS:
             drop_size: Minimum size to keep detections
             max_detections_per_concept: Max detections per concept (-1 for all)
             mask_expansion: Expand/shrink masks by N pixels (positive=expand)
+            mask_expansion_mode: Select fixed pixels or crop-ratio expansion
+            mask_expansion_ratio: Expand/shrink masks by crop ratio
             dedup_threshold: IoU threshold for deduplication (0.0 = no dedup)
             bbox_fill: Whether to fill bbox in mask
             round_to: Round crop dimensions to multiple of this value
@@ -814,7 +868,23 @@ class SAM3MultiConceptGroundingSEGS:
         combined_scores = torch.cat(all_scores, dim=0) if all_scores else None
 
         # Apply mask expansion/erosion
-        if mask_expansion != 0:
+        if mask_expansion_mode == "crop_ratio":
+            if mask_expansion_ratio != 0:
+                crop_regions = [
+                    make_crop_region(
+                        img_w,
+                        img_h,
+                        box.cpu().numpy(),
+                        crop_factor,
+                        None,
+                        round_to,
+                    )
+                    for box in combined_boxes
+                ]
+                combined_masks = dilate_masks_by_crop_ratio(
+                    combined_masks, mask_expansion_ratio, crop_regions
+                )
+        elif mask_expansion != 0:
             combined_masks = dilate_masks(combined_masks, mask_expansion)
 
         # Apply deduplication by IoU (merge overlapping masks)
@@ -1265,7 +1335,24 @@ class SAM3StagedDetectSEGS:
                         "min": -100,
                         "max": 100,
                         "step": 1,
-                        "tooltip": "Expand/shrink target masks by N pixels (positive=expand, negative=shrink)",
+                        "tooltip": "Expand/shrink target masks by N pixels when mask_expansion_mode is pixels",
+                    },
+                ),
+                "mask_expansion_mode": (
+                    ["pixels", "crop_ratio"],
+                    {
+                        "default": "pixels",
+                        "tooltip": "Use fixed pixel expansion or crop-ratio expansion",
+                    },
+                ),
+                "mask_expansion_ratio": (
+                    "FLOAT",
+                    {
+                        "default": 0.0,
+                        "min": -1.0,
+                        "max": 1.0,
+                        "step": 0.001,
+                        "tooltip": "Expand/shrink target masks by crop ratio when mask_expansion_mode is crop_ratio. 0.05 means 5% of the crop's shorter edge.",
                     },
                 ),
                 "scope_dedup_threshold": (
@@ -1335,6 +1422,8 @@ class SAM3StagedDetectSEGS:
         bbox_fill: bool = False,
         round_to: int = 0,
         offload_model: bool = True,
+        mask_expansion_mode: str = "pixels",
+        mask_expansion_ratio: float = 0.0,
     ):
         """
         Perform two-stage scope-then-target detection.
@@ -1351,6 +1440,8 @@ class SAM3StagedDetectSEGS:
             max_scope_detections: Max scope detections (-1 for all)
             max_targets_per_scope: Max targets per scope region (-1 for all)
             mask_expansion: Expand/shrink target masks by N pixels
+            mask_expansion_mode: Select fixed pixels or crop-ratio expansion
+            mask_expansion_ratio: Expand/shrink target masks by crop ratio
             scope_dedup_threshold: IoU threshold for merging overlapping scopes
             group_by_scope: If True, output one SEGS per scope with combined targets
             bbox_fill: Whether to fill bbox in mask
@@ -1574,7 +1665,12 @@ class SAM3StagedDetectSEGS:
         combined_scores = torch.stack(all_target_scores, dim=0) if all_target_scores else torch.ones(len(all_target_masks))
 
         # Apply mask expansion/erosion
-        if mask_expansion != 0:
+        if mask_expansion_mode == "crop_ratio":
+            if mask_expansion_ratio != 0:
+                combined_masks = dilate_masks_by_crop_ratio(
+                    combined_masks, mask_expansion_ratio, all_search_regions
+                )
+        elif mask_expansion != 0:
             combined_masks = dilate_masks(combined_masks, mask_expansion)
 
         # Create labels (all targets have same label)

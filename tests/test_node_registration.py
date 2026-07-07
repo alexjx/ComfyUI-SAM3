@@ -149,3 +149,49 @@ def test_node_categories():
     print(f'[OK] Nodes organized in {len(category_counts)} categories:')
     for cat, count in sorted(category_counts.items()):
         print(f'  - {cat}: {count} nodes')
+
+
+@pytest.mark.unit
+def test_staged_segs_mask_expansion_mode():
+    """Test that staged SEGS supports fixed pixel and crop ratio expansion."""
+    from nodes.sam3_segs_nodes import SAM3StagedDetectSEGS
+
+    inputs = SAM3StagedDetectSEGS.INPUT_TYPES()
+    optional = inputs.get('optional', {})
+
+    assert 'mask_expansion' in optional, 'Missing mask_expansion input'
+    assert optional['mask_expansion'][0] == 'INT'
+    assert 'mask_expansion_mode' in optional, 'Missing mask_expansion_mode input'
+    assert optional['mask_expansion_mode'][0] == ['pixels', 'crop_ratio']
+    assert optional['mask_expansion_mode'][1]['default'] == 'pixels'
+    assert 'mask_expansion_ratio' in optional, 'Missing mask_expansion_ratio input'
+    assert optional['mask_expansion_ratio'][0] == 'FLOAT'
+    assert optional['mask_expansion_ratio'][1]['step'] == 0.001
+
+
+@pytest.mark.unit
+def test_multi_concept_segs_mask_expansion_mode():
+    """Test that multi-concept SEGS supports fixed pixel and crop ratio expansion."""
+    from nodes.sam3_segs_nodes import SAM3MultiConceptGroundingSEGS
+
+    inputs = SAM3MultiConceptGroundingSEGS.INPUT_TYPES()
+    optional = inputs.get('optional', {})
+
+    assert 'mask_expansion' in optional, 'Missing mask_expansion input'
+    assert optional['mask_expansion'][0] == 'INT'
+    assert 'mask_expansion_mode' in optional, 'Missing mask_expansion_mode input'
+    assert optional['mask_expansion_mode'][0] == ['pixels', 'crop_ratio']
+    assert optional['mask_expansion_mode'][1]['default'] == 'pixels'
+    assert 'mask_expansion_ratio' in optional, 'Missing mask_expansion_ratio input'
+    assert optional['mask_expansion_ratio'][0] == 'FLOAT'
+    assert optional['mask_expansion_ratio'][1]['step'] == 0.001
+
+
+@pytest.mark.unit
+def test_crop_ratio_to_pixels_uses_shorter_crop_edge():
+    """Test signed crop-ratio expansion conversion."""
+    from nodes.sam3_segs_nodes import crop_ratio_to_pixels
+
+    assert crop_ratio_to_pixels(0.05, [10, 20, 210, 120]) == 5
+    assert crop_ratio_to_pixels(-0.05, [10, 20, 210, 120]) == -5
+    assert crop_ratio_to_pixels(0.05, [0, 0, 80, 200]) == 4
