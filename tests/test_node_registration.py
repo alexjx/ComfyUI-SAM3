@@ -159,6 +159,20 @@ def test_staged_segs_mask_expansion_mode():
     inputs = SAM3StagedDetectSEGS.INPUT_TYPES()
     optional = inputs.get('optional', {})
 
+    assert SAM3StagedDetectSEGS.RETURN_TYPES == (
+        'SEGS',
+        'SEGS',
+        'SEGS',
+        'SEGS',
+        'SEGS',
+    )
+    assert SAM3StagedDetectSEGS.RETURN_NAMES == (
+        'segs',
+        'scope_segs',
+        'search_segs',
+        'raw_target_segs',
+        'trimmed_target_segs',
+    )
     assert 'mask_expansion' in optional, 'Missing mask_expansion input'
     assert optional['mask_expansion'][0] == 'INT'
     assert 'mask_expansion_mode' in optional, 'Missing mask_expansion_mode input'
@@ -171,7 +185,7 @@ def test_staged_segs_mask_expansion_mode():
 
 @pytest.mark.unit
 def test_staged_segs_scope_accepts_multiple_concepts():
-    """Test that staged SEGS documents comma-separated scopes."""
+    """Test that staged SEGS documents comma-separated scopes and targets."""
     from nodes.sam3_segs_nodes import SAM3StagedDetectSEGS
 
     inputs = SAM3StagedDetectSEGS.INPUT_TYPES()
@@ -180,6 +194,9 @@ def test_staged_segs_scope_accepts_multiple_concepts():
     assert 'scope' in required, 'Missing scope input'
     assert required['scope'][0] == 'STRING'
     assert 'comma-separated' in required['scope'][1]['tooltip']
+    assert 'target' in required, 'Missing target input'
+    assert required['target'][0] == 'STRING'
+    assert 'comma-separated' in required['target'][1]['tooltip']
 
 
 @pytest.mark.unit
@@ -261,11 +278,12 @@ def test_staged_segs_detects_targets_for_each_scope():
                     'scores': torch.tensor([0.9], dtype=torch.float32),
                 }
 
+            score = 0.9 if prompt == 'nail' else 0.8
             mask = torch.ones((1, height, width), dtype=torch.float32)
             return {
                 'masks': mask,
                 'boxes': torch.tensor([[0, 0, width, height]], dtype=torch.float32),
-                'scores': torch.tensor([0.8], dtype=torch.float32),
+                'scores': torch.tensor([score], dtype=torch.float32),
             }
 
     processor = FakeProcessor()
@@ -276,7 +294,13 @@ def test_staged_segs_detects_targets_for_each_scope():
     )
     image = torch.zeros((1, 40, 40, 3), dtype=torch.float32)
 
-    (segs,) = SAM3StagedDetectSEGS().segment(
+    (
+        segs,
+        scope_segs,
+        search_segs,
+        raw_target_segs,
+        trimmed_target_segs,
+    ) = SAM3StagedDetectSEGS().segment(
         model,
         image,
         scope='hand, foot',
@@ -290,3 +314,72 @@ def test_staged_segs_detects_targets_for_each_scope():
     assert len(segs[1]) == 2
     assert [seg.label for seg in segs[1]] == ['nail', 'nail']
     assert [seg.bbox for seg in segs[1]] == [(22, 22, 32, 32), (10, 10, 20, 20)]
+    assert [seg.label for seg in scope_segs[1]] == ['foot', 'hand']
+    assert [seg.label for seg in search_segs[1]] == ['foot:search', 'hand:search']
+    assert [seg.label for seg in raw_target_segs[1]] == ['nail', 'nail']
+    assert [seg.label for seg in trimmed_target_segs[1]] == ['nail', 'nail']
+
+
+@pytest.mark.unit
+def test_staged_segs_detects_each_target_concept():
+    """Test that comma-separated staged targets keep per-concept labels."""
+    import torch
+    from types import SimpleNamespace
+    from nodes.sam3_segs_nodes import SAM3StagedDetectSEGS
+
+    class FakeProcessor:
+        def __init__(self):
+            self.prompts = []
+
+        def sync_device_with_model(self):
+            pass
+
+        def set_confidence_threshold(self, threshold):
+            self.threshold = threshold
+
+        def set_image(self, image):
+            return {'size': image.size}
+
+        def set_text_prompt(self, prompt, state):
+            self.prompts.append(prompt)
+            width, height = state['size']
+
+            if prompt == 'hand':
+                mask = torch.zeros((1, height, width), dtype=torch.float32)
+                mask[0, 10:20, 10:20] = 1
+                return {
+                    'masks': mask,
+                    'boxes': torch.tensor([[10, 10, 20, 20]], dtype=torch.float32),
+                    'scores': torch.tensor([0.7], dtype=torch.float32),
+                }
+
+            score = 0.9 if prompt == 'nail' else 0.8
+            mask = torch.ones((1, height, width), dtype=torch.float32)
+            return {
+                'masks': mask,
+                'boxes': torch.tensor([[0, 0, width, height]], dtype=torch.float32),
+                'scores': torch.tensor([score], dtype=torch.float32),
+            }
+
+    processor = FakeProcessor()
+    model = SimpleNamespace(
+        processor=processor,
+        sam3_wrapper=SimpleNamespace(device='cpu'),
+        unpatch_model=lambda: None,
+    )
+    image = torch.zeros((1, 40, 40, 3), dtype=torch.float32)
+
+    (segs, _scope_segs, _search_segs, _raw_target_segs, _trimmed_target_segs) = SAM3StagedDetectSEGS().segment(
+        model,
+        image,
+        scope='hand',
+        target='nail, ring',
+        crop_factor=1.0,
+        drop_size=1,
+        offload_model=False,
+    )
+
+    assert processor.prompts == ['hand', 'nail', 'ring']
+    assert len(segs[1]) == 2
+    assert [seg.label for seg in segs[1]] == ['nail', 'ring']
+    assert [seg.bbox for seg in segs[1]] == [(10, 10, 20, 20), (10, 10, 20, 20)]

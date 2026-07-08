@@ -115,6 +115,51 @@ def parse_concepts(concepts: str) -> List[str]:
     return [concept.strip() for concept in concepts.split(",") if concept.strip()]
 
 
+def empty_segs(image_shape: Tuple[int, int]) -> Tuple:
+    """Create an empty SEGS value for an image shape."""
+    return (image_shape, [])
+
+
+def bbox_from_mask(mask: torch.Tensor) -> Optional[torch.Tensor]:
+    """Calculate a bbox from a full-image mask."""
+    mask_np = torch.squeeze(mask).detach().cpu().numpy()
+    rows = np.any(mask_np > 0.5, axis=1)
+    cols = np.any(mask_np > 0.5, axis=0)
+    if not np.any(rows) or not np.any(cols):
+        return None
+
+    y_indices = np.where(rows)[0]
+    x_indices = np.where(cols)[0]
+    return torch.tensor(
+        [x_indices[0], y_indices[0], x_indices[-1] + 1, y_indices[-1] + 1],
+        dtype=torch.float32,
+    )
+
+
+def make_debug_seg(
+    mask: torch.Tensor,
+    box,
+    score,
+    label: str,
+    crop_region: List[int],
+):
+    """Create a SEG using an already-known crop region."""
+    mask_np = torch.squeeze(mask).detach().cpu().numpy()
+    cx1, cy1, cx2, cy2 = crop_region
+    cropped_mask = mask_np[cy1:cy2, cx1:cx2].copy()
+    score_value = float(score.detach().cpu().item()) if isinstance(score, torch.Tensor) else float(score)
+
+    return SEG(
+        cropped_image=None,
+        cropped_mask=cropped_mask.astype(np.float32),
+        confidence=score_value,
+        crop_region=tuple(map(int, crop_region)),
+        bbox=tuple(map(int, box)),
+        label=label,
+        control_net_wrapper=None,
+    )
+
+
 from .utils import (
     comfy_image_to_pil,
     pil_to_comfy_image,
@@ -1268,7 +1313,7 @@ class SAM3StagedDetectSEGS:
                     {
                         "default": "",
                         "multiline": False,
-                        "tooltip": "Refined detection target (e.g., 'finger nails')",
+                        "tooltip": "Refined detection targets, comma-separated (e.g., 'fingernail,ring')",
                     },
                 ),
                 "scope_threshold": (
@@ -1404,8 +1449,14 @@ class SAM3StagedDetectSEGS:
             },
         }
 
-    RETURN_TYPES = ("SEGS",)
-    RETURN_NAMES = ("segs",)
+    RETURN_TYPES = ("SEGS", "SEGS", "SEGS", "SEGS", "SEGS")
+    RETURN_NAMES = (
+        "segs",
+        "scope_segs",
+        "search_segs",
+        "raw_target_segs",
+        "trimmed_target_segs",
+    )
     FUNCTION = "segment"
     CATEGORY = "SAM3/SEGS"
 
@@ -1437,7 +1488,7 @@ class SAM3StagedDetectSEGS:
             sam3_model: SAM3ModelPatcher from LoadSAM3Model node
             image: ComfyUI image tensor [B, H, W, C]
             scope: Comma-separated text concepts for broad search areas
-            target: Text concept for refined detection
+            target: Comma-separated text concepts for refined detection
             scope_threshold: Minimum confidence for scope detection
             target_threshold: Minimum confidence for target detection
             crop_factor: Expand scope bbox for search area and final SEGS crops
@@ -1454,18 +1505,20 @@ class SAM3StagedDetectSEGS:
             offload_model: Whether to offload model to CPU after
 
         Returns:
-            Tuple of (SEGS,) containing target detections
+            Tuple containing final target SEGS and staged debug SEGS
         """
         # Validate inputs
         scope_list = parse_concepts(scope)
-        target = target.strip()
+        target_list = parse_concepts(target)
+        grouped_target_label = ", ".join(target_list)
 
-        log.info(f"[SAM3 Staged] Scopes: {scope_list}, Target: '{target}'")
+        log.info(f"[SAM3 Staged] Scopes: {scope_list}, Targets: {target_list}")
 
-        if not scope_list or not target:
+        if not scope_list or not target_list:
             pil_image = comfy_image_to_pil(image)
             img_h, img_w = pil_image.size[1], pil_image.size[0]
-            return (((img_h, img_w), []),)
+            empty = empty_segs((img_h, img_w))
+            return (empty, empty, empty, empty, empty)
 
         # Load model to GPU
         comfy.model_management.load_models_gpu([sam3_model])
@@ -1530,7 +1583,8 @@ class SAM3StagedDetectSEGS:
                 gc.collect()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
-            return (((img_h, img_w), []),)
+            empty = empty_segs((img_h, img_w))
+            return (empty, empty, empty, empty, empty)
 
         scope_masks = torch.cat(all_scope_masks, dim=0)
         scope_boxes = torch.cat(all_scope_boxes, dim=0)
@@ -1569,11 +1623,38 @@ class SAM3StagedDetectSEGS:
 
         log.info(f"[SAM3 Staged] Found {len(scope_masks)} scope regions")
 
+        scope_seg_items = []
+        scope_masks_np = scope_masks.cpu().numpy()
+        scope_boxes_np = scope_boxes.cpu().numpy()
+        scope_scores_np = scope_scores.cpu().numpy()
+        for mask, box, score, label in zip(
+            scope_masks_np, scope_boxes_np, scope_scores_np, all_scope_labels
+        ):
+            crop_region = make_crop_region(
+                img_w, img_h, box, 1.0, None, round_to
+            )
+            scope_seg_items.append(
+                SEG(
+                    cropped_image=None,
+                    cropped_mask=np.squeeze(mask)[crop_region[1] : crop_region[3], crop_region[0] : crop_region[2]].copy().astype(np.float32),
+                    confidence=float(score),
+                    crop_region=tuple(map(int, crop_region)),
+                    bbox=tuple(map(int, box)),
+                    label=label,
+                    control_net_wrapper=None,
+                )
+            )
+        scope_segs = ((img_h, img_w), scope_seg_items)
+
         # Stage 2: Detect targets within each scope region
         all_target_masks = []
         all_target_boxes = []
         all_target_scores = []
+        all_target_labels = []
         all_search_regions = []  # Track search region for each target
+        search_seg_items = []
+        raw_target_seg_items = []
+        trimmed_target_seg_items = []
 
         processor.set_confidence_threshold(target_threshold)
 
@@ -1589,25 +1670,78 @@ class SAM3StagedDetectSEGS:
             )
             sx1, sy1, sx2, sy2 = search_region
 
+            search_mask = torch.zeros(
+                (img_h, img_w), dtype=scope_mask.dtype, device=scope_mask.device
+            )
+            search_mask[sy1:sy2, sx1:sx2] = 1.0
+            search_seg_items.append(
+                make_debug_seg(
+                    search_mask,
+                    search_region,
+                    scope_scores[scope_idx],
+                    f"{scope_label}:search",
+                    search_region,
+                )
+            )
+
             # Crop image to search area
             cropped_pil = pil_image.crop((sx1, sy1, sx2, sy2))
 
             # Detect targets in cropped region
-            target_state = processor.set_image(cropped_pil)
-            target_state = processor.set_text_prompt(target, target_state)
+            base_target_state = processor.set_image(cropped_pil)
 
-            target_masks_crop = target_state.get("masks", None)
-            target_boxes_crop = target_state.get("boxes", None)
-            target_scores_crop = target_state.get("scores", None)
+            target_masks = []
+            target_boxes = []
+            target_scores = []
+            target_labels = []
 
-            del target_state
-            gc.collect()
+            for target in target_list:
+                target_state = (
+                    dict(base_target_state)
+                    if isinstance(base_target_state, dict)
+                    else base_target_state
+                )
+                target_state = processor.set_text_prompt(target, target_state)
 
-            if target_masks_crop is None or len(target_masks_crop) == 0:
+                masks = target_state.get("masks", None)
+                boxes = target_state.get("boxes", None)
+                scores = target_state.get("scores", None)
+
+                del target_state
+                gc.collect()
+
+                if masks is None or len(masks) == 0:
+                    log.info(
+                        f"[SAM3 Staged] Scope {scope_idx} '{scope_label}', target '{target}': no targets found"
+                    )
+                    continue
+
+                target_masks.append(masks)
+                if boxes is not None:
+                    target_boxes.append(boxes)
+                if scores is not None:
+                    target_scores.append(scores)
+                target_labels.extend([target] * len(masks))
+
+                log.info(
+                    f"[SAM3 Staged] Scope {scope_idx} '{scope_label}', target '{target}': {len(masks)} raw targets"
+                )
+
+            del base_target_state
+
+            if not target_masks:
                 log.info(
                     f"[SAM3 Staged] Scope {scope_idx} '{scope_label}': no targets found"
                 )
                 continue
+
+            target_masks_crop = torch.cat(target_masks, dim=0)
+            target_boxes_crop = torch.cat(target_boxes, dim=0) if target_boxes else None
+            target_scores_crop = (
+                torch.cat(target_scores, dim=0)
+                if len(target_scores) == len(target_masks)
+                else torch.ones(len(target_masks_crop), device=target_masks_crop.device)
+            )
 
             # Sort and limit targets per scope
             if target_scores_crop is not None and len(target_scores_crop) > 0:
@@ -1615,11 +1749,13 @@ class SAM3StagedDetectSEGS:
                 target_masks_crop = target_masks_crop[sorted_indices]
                 target_boxes_crop = target_boxes_crop[sorted_indices] if target_boxes_crop is not None else None
                 target_scores_crop = target_scores_crop[sorted_indices]
+                target_labels = [target_labels[i] for i in sorted_indices.tolist()]
 
                 if max_targets_per_scope > 0 and len(target_masks_crop) > max_targets_per_scope:
                     target_masks_crop = target_masks_crop[:max_targets_per_scope]
                     target_boxes_crop = target_boxes_crop[:max_targets_per_scope] if target_boxes_crop is not None else None
                     target_scores_crop = target_scores_crop[:max_targets_per_scope]
+                    target_labels = target_labels[:max_targets_per_scope]
 
             log.info(
                 f"[SAM3 Staged] Scope {scope_idx} '{scope_label}': found {len(target_masks_crop)} raw targets"
@@ -1636,6 +1772,22 @@ class SAM3StagedDetectSEGS:
                 # Transform to full image
                 target_mask_full = torch.zeros((img_h, img_w), dtype=combined_mask_crop.dtype, device=combined_mask_crop.device)
                 target_mask_full[sy1:sy2, sx1:sx2] = combined_mask_crop
+                raw_box_full = bbox_from_mask(target_mask_full)
+                if raw_box_full is not None:
+                    raw_score = (
+                        target_scores_crop.max()
+                        if target_scores_crop is not None and len(target_scores_crop) > 0
+                        else torch.tensor(1.0)
+                    )
+                    raw_target_seg_items.append(
+                        make_debug_seg(
+                            target_mask_full,
+                            raw_box_full,
+                            raw_score,
+                            grouped_target_label,
+                            search_region,
+                        )
+                    )
 
                 # Trim by scope mask (intersection)
                 target_mask_trimmed = target_mask_full * scope_mask
@@ -1662,7 +1814,17 @@ class SAM3StagedDetectSEGS:
                         all_target_masks.append(target_mask_trimmed)
                         all_target_boxes.append(target_box_full)
                         all_target_scores.append(target_score)
+                        all_target_labels.append(grouped_target_label)
                         all_search_regions.append(search_region)  # Store search region
+                        trimmed_target_seg_items.append(
+                            make_debug_seg(
+                                target_mask_trimmed,
+                                target_box_full,
+                                target_score,
+                                grouped_target_label,
+                                search_region,
+                            )
+                        )
                         valid_count += 1
 
             else:
@@ -1672,6 +1834,25 @@ class SAM3StagedDetectSEGS:
                     target_mask_full = torch.zeros((img_h, img_w), dtype=target_masks_crop.dtype, device=target_masks_crop.device)
                     target_mask_crop = target_masks_crop[t_idx].squeeze()
                     target_mask_full[sy1:sy2, sx1:sx2] = target_mask_crop
+                    if target_boxes_crop is not None:
+                        tx1, ty1, tx2, ty2 = target_boxes_crop[t_idx].detach().cpu().numpy()
+                        raw_box_full = torch.tensor(
+                            [tx1 + sx1, ty1 + sy1, tx2 + sx1, ty2 + sy1],
+                            dtype=torch.float32,
+                        )
+                    else:
+                        raw_box_full = bbox_from_mask(target_mask_full)
+
+                    if raw_box_full is not None:
+                        raw_target_seg_items.append(
+                            make_debug_seg(
+                                target_mask_full,
+                                raw_box_full,
+                                target_scores_crop[t_idx],
+                                target_labels[t_idx],
+                                search_region,
+                            )
+                        )
 
                     # Trim by scope mask (intersection)
                     target_mask_trimmed = target_mask_full * scope_mask
@@ -1693,7 +1874,19 @@ class SAM3StagedDetectSEGS:
                             all_target_boxes.append(target_box_full)
                             if target_scores_crop is not None:
                                 all_target_scores.append(target_scores_crop[t_idx])
+                            else:
+                                all_target_scores.append(torch.tensor(1.0))
+                            all_target_labels.append(target_labels[t_idx])
                             all_search_regions.append(search_region)  # Store search region
+                            trimmed_target_seg_items.append(
+                                make_debug_seg(
+                                    target_mask_trimmed,
+                                    target_box_full,
+                                    all_target_scores[-1],
+                                    target_labels[t_idx],
+                                    search_region,
+                                )
+                            )
                             valid_count += 1
 
             log.info(
@@ -1708,7 +1901,14 @@ class SAM3StagedDetectSEGS:
                 gc.collect()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
-            return (((img_h, img_w), []),)
+            empty = empty_segs((img_h, img_w))
+            return (
+                empty,
+                scope_segs,
+                ((img_h, img_w), search_seg_items),
+                ((img_h, img_w), raw_target_seg_items),
+                ((img_h, img_w), trimmed_target_seg_items),
+            )
 
         # Combine all target detections
         combined_masks = torch.stack(all_target_masks, dim=0)
@@ -1724,8 +1924,7 @@ class SAM3StagedDetectSEGS:
         elif mask_expansion != 0:
             combined_masks = dilate_masks(combined_masks, mask_expansion)
 
-        # Create labels (all targets have same label)
-        labels = [target] * len(combined_masks)
+        labels = all_target_labels
 
         # Convert to SEGS using search regions as crop regions (no double expansion)
         seg_items = []
@@ -1783,7 +1982,13 @@ class SAM3StagedDetectSEGS:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
-        return (segs,)
+        return (
+            segs,
+            scope_segs,
+            ((img_h, img_w), search_seg_items),
+            ((img_h, img_w), raw_target_seg_items),
+            ((img_h, img_w), trimmed_target_seg_items),
+        )
 
 
 class SAM3GroundingToSEGS:
