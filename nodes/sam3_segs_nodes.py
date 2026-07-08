@@ -110,6 +110,11 @@ def dilate_masks_by_crop_ratio(
     return torch.stack(result, dim=0).to(masks.device)
 
 
+def parse_concepts(concepts: str) -> List[str]:
+    """Parse a comma-separated prompt list."""
+    return [concept.strip() for concept in concepts.split(",") if concept.strip()]
+
+
 from .utils import (
     comfy_image_to_pil,
     pil_to_comfy_image,
@@ -764,7 +769,7 @@ class SAM3MultiConceptGroundingSEGS:
             Tuple of (SEGS,)
         """
         # Parse concepts
-        concepts_list = [c.strip() for c in concepts.split(",") if c.strip()]
+        concepts_list = parse_concepts(concepts)
 
         log.info(f"[SAM3 MultiConcept] Processing concepts: {concepts_list}")
 
@@ -1093,7 +1098,7 @@ class SAM3MultiConceptGroundingSEGSV2:
         Returns:
             Tuple of (SEGS,)
         """
-        concepts_list = [c.strip() for c in concepts.split(",") if c.strip()]
+        concepts_list = parse_concepts(concepts)
 
         log.info(
             f"[SAM3 MultiConcept V2] Processing concepts: {concepts_list} "
@@ -1255,7 +1260,7 @@ class SAM3StagedDetectSEGS:
                     {
                         "default": "",
                         "multiline": False,
-                        "tooltip": "Broad area to search within (e.g., 'hand')",
+                        "tooltip": "Broad areas to search within, comma-separated (e.g., 'hand,foot')",
                     },
                 ),
                 "target": (
@@ -1431,7 +1436,7 @@ class SAM3StagedDetectSEGS:
         Args:
             sam3_model: SAM3ModelPatcher from LoadSAM3Model node
             image: ComfyUI image tensor [B, H, W, C]
-            scope: Text concept for broad search area
+            scope: Comma-separated text concepts for broad search areas
             target: Text concept for refined detection
             scope_threshold: Minimum confidence for scope detection
             target_threshold: Minimum confidence for target detection
@@ -1452,12 +1457,12 @@ class SAM3StagedDetectSEGS:
             Tuple of (SEGS,) containing target detections
         """
         # Validate inputs
-        scope = scope.strip()
+        scope_list = parse_concepts(scope)
         target = target.strip()
 
-        log.info(f"[SAM3 Staged] Scope: '{scope}', Target: '{target}'")
+        log.info(f"[SAM3 Staged] Scopes: {scope_list}, Target: '{target}'")
 
-        if not scope or not target:
+        if not scope_list or not target:
             pil_image = comfy_image_to_pil(image)
             img_h, img_w = pil_image.size[1], pil_image.size[0]
             return (((img_h, img_w), []),)
@@ -1480,16 +1485,46 @@ class SAM3StagedDetectSEGS:
 
         # Stage 1: Detect scope regions
         processor.set_confidence_threshold(scope_threshold)
-        scope_state = processor.set_image(pil_image)
-        scope_state = processor.set_text_prompt(scope, scope_state)
+        base_scope_state = processor.set_image(pil_image)
 
-        scope_masks = scope_state.get("masks", None)
-        scope_boxes = scope_state.get("boxes", None)
-        scope_scores = scope_state.get("scores", None)
+        all_scope_masks = []
+        all_scope_boxes = []
+        all_scope_scores = []
+        all_scope_labels = []
 
-        if scope_masks is None or len(scope_masks) == 0 or scope_boxes is None:
-            log.info(f"[SAM3 Staged] No scope detections found for '{scope}'")
+        for scope in scope_list:
+            scope_state = (
+                dict(base_scope_state)
+                if isinstance(base_scope_state, dict)
+                else base_scope_state
+            )
+            scope_state = processor.set_text_prompt(scope, scope_state)
+
+            masks = scope_state.get("masks", None)
+            boxes = scope_state.get("boxes", None)
+            scores = scope_state.get("scores", None)
+
             del scope_state
+            gc.collect()
+
+            if masks is None or len(masks) == 0 or boxes is None:
+                log.info(
+                    f"[SAM3 Staged] '{scope}': no scope detections (threshold: {scope_threshold})"
+                )
+                continue
+
+            all_scope_masks.append(masks)
+            all_scope_boxes.append(boxes)
+            if scores is not None:
+                all_scope_scores.append(scores)
+            all_scope_labels.extend([scope] * len(masks))
+
+            log.info(f"[SAM3 Staged] '{scope}': {len(masks)} scope detections")
+
+        del base_scope_state
+
+        if not all_scope_masks:
+            log.info(f"[SAM3 Staged] No scope detections found for {scope_list}")
             if offload_model:
                 sam3_model.unpatch_model()
                 gc.collect()
@@ -1497,33 +1532,42 @@ class SAM3StagedDetectSEGS:
                     torch.cuda.empty_cache()
             return (((img_h, img_w), []),)
 
+        scope_masks = torch.cat(all_scope_masks, dim=0)
+        scope_boxes = torch.cat(all_scope_boxes, dim=0)
+        scope_scores = (
+            torch.cat(all_scope_scores, dim=0)
+            if len(all_scope_scores) == len(all_scope_masks)
+            else torch.ones(len(scope_masks), device=scope_masks.device)
+        )
+
         # Sort by score and limit scope detections
         if scope_scores is not None and len(scope_scores) > 0:
             sorted_indices = torch.argsort(scope_scores, descending=True)
             scope_masks = scope_masks[sorted_indices]
             scope_boxes = scope_boxes[sorted_indices] if scope_boxes is not None else None
             scope_scores = scope_scores[sorted_indices]
+            all_scope_labels = [all_scope_labels[i] for i in sorted_indices.tolist()]
 
             if max_scope_detections > 0 and len(scope_masks) > max_scope_detections:
                 scope_masks = scope_masks[:max_scope_detections]
                 scope_boxes = scope_boxes[:max_scope_detections] if scope_boxes is not None else None
                 scope_scores = scope_scores[:max_scope_detections]
+                all_scope_labels = all_scope_labels[:max_scope_detections]
 
         # Apply deduplication to scope detections
         if scope_dedup_threshold > 0.0:
             before_count = len(scope_masks)
-            scope_labels = [scope] * len(scope_masks)
-            scope_masks, scope_boxes, scope_scores, _ = deduplicate_masks_by_iou(
-                scope_masks, scope_boxes, scope_scores, scope_labels, scope_dedup_threshold
+            scope_masks, scope_boxes, scope_scores, all_scope_labels = deduplicate_masks_by_iou(
+                scope_masks,
+                scope_boxes,
+                scope_scores,
+                all_scope_labels,
+                scope_dedup_threshold,
             )
             after_count = len(scope_masks)
             log.info(f"[SAM3 Staged] Scope dedup: {before_count} -> {after_count} regions (IoU threshold: {scope_dedup_threshold})")
 
         log.info(f"[SAM3 Staged] Found {len(scope_masks)} scope regions")
-
-        # Clean up scope state
-        del scope_state
-        gc.collect()
 
         # Stage 2: Detect targets within each scope region
         all_target_masks = []
@@ -1534,6 +1578,7 @@ class SAM3StagedDetectSEGS:
         processor.set_confidence_threshold(target_threshold)
 
         for scope_idx, scope_box in enumerate(scope_boxes):
+            scope_label = all_scope_labels[scope_idx]
             # Get scope mask for validation
             scope_mask = scope_masks[scope_idx].squeeze()  # [H, W]
 
@@ -1559,7 +1604,9 @@ class SAM3StagedDetectSEGS:
             gc.collect()
 
             if target_masks_crop is None or len(target_masks_crop) == 0:
-                log.info(f"[SAM3 Staged] Scope {scope_idx}: no targets found")
+                log.info(
+                    f"[SAM3 Staged] Scope {scope_idx} '{scope_label}': no targets found"
+                )
                 continue
 
             # Sort and limit targets per scope
@@ -1574,7 +1621,9 @@ class SAM3StagedDetectSEGS:
                     target_boxes_crop = target_boxes_crop[:max_targets_per_scope] if target_boxes_crop is not None else None
                     target_scores_crop = target_scores_crop[:max_targets_per_scope]
 
-            log.info(f"[SAM3 Staged] Scope {scope_idx}: found {len(target_masks_crop)} raw targets")
+            log.info(
+                f"[SAM3 Staged] Scope {scope_idx} '{scope_label}': found {len(target_masks_crop)} raw targets"
+            )
 
             # Validate and trim targets by scope mask
             valid_count = 0
@@ -1647,7 +1696,9 @@ class SAM3StagedDetectSEGS:
                             all_search_regions.append(search_region)  # Store search region
                             valid_count += 1
 
-            log.info(f"[SAM3 Staged] Scope {scope_idx}: {valid_count} targets after scope validation")
+            log.info(
+                f"[SAM3 Staged] Scope {scope_idx} '{scope_label}': {valid_count} targets after scope validation"
+            )
 
         # Check if we found any targets
         if not all_target_masks:
